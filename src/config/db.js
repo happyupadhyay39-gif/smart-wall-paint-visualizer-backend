@@ -13,7 +13,7 @@ async function connectDB() {
     console.log('MongoDB connected successfully.');
     return true;
   } catch (error) {
-    console.error(
+    console.error(  
       'MongoDB connection failed. Check MONGODB_URI and database network access.',
       error.name
     );

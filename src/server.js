@@ -4,6 +4,8 @@ const cors = require('cors');
 const express = require('express');
 const helmet = require('helmet');
 const connectDB = require('./config/db');
+const authRoutes = require('./routes/authRoutes');
+const { protect } = require('./middleware/authMiddleware');
 
 const app = express();
 const clientOrigins = (process.env.CLIENT_URL || '')
@@ -34,6 +36,16 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+app.use('/api/auth', authRoutes);
+
+app.get('/api/test-protected', protect, (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: 'Protected route accessed successfully.',
+    user: req.user,
+  });
+});
+
 app.use((req, res) => {
   res.status(404).json({
     success: false,
@@ -56,9 +68,15 @@ app.use((error, req, res, next) => {
 });
 
 async function startServer() {
-  await connectDB();
+  const isConnected = await connectDB();
+
+  if (!isConnected) {
+    console.error('Server startup aborted because database connection failed.');
+    process.exit(1);
+  }
 
   const port = process.env.PORT || 5000;
+
   app.listen(port, () => {
     console.log(`Server listening on port ${port}.`);
   });
