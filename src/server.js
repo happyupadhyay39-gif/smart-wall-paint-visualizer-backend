@@ -6,6 +6,7 @@ const helmet = require('helmet');
 const connectDB = require('./config/db');
 const authRoutes = require('./routes/authRoutes');
 const { protect } = require('./middleware/authMiddleware');
+const { adminOnly } = require('./middleware/roleMiddleware');
 
 const app = express();
 const clientOrigins = (process.env.CLIENT_URL || '')
@@ -43,6 +44,13 @@ app.get('/api/test-protected', protect, (req, res) => {
     success: true,
     message: 'Protected route accessed successfully.',
     user: req.user,
+  });
+});
+
+app.get('/api/test-admin', protect, adminOnly, (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: 'Admin route accessed successfully.',
   });
 });
 

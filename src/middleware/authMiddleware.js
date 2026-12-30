@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
+const User = require('../models/User');
 
-function protect(req, res, next) {
+async function protect(req, res, next) {
   const authorizationHeader = req.headers.authorization;
   const bearerMatch =
     typeof authorizationHeader === 'string'
@@ -26,8 +27,21 @@ function protect(req, res, next) {
     });
   }
 
-  req.user = decodedPayload;
-  return next();
+  try {
+    const user = await User.findById(decodedPayload.id);
+
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: 'Not authorized, user no longer exists.',
+      });
+    }
+
+    req.user = user;
+    return next();
+  } catch (error) {
+    return next(error);
+  }
 }
 
 module.exports = { protect };
