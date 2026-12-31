@@ -3,10 +3,14 @@ const Project = require('../models/Project');
 const {
   uploadRoomImage,
   deleteRoomImage,
+  getRoomImageDownloadUrl,
 } = require('../services/cloudinaryService');
 
 const namePath = Project.schema.path('name');
 const roomTypePath = Project.schema.path('roomType');
+const roomImageDownloadTimeoutMs = 15 * 1000;
+const maximumRoomImageDownloadBytes = 10 * 1024 * 1024;
+const cloudinaryApiHostname = 'api.cloudinary.com';
 const mimeTypeByFormat = {
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
@@ -199,4 +203,271 @@ async function getProjectById(req, res, next) {
   }
 }
 
-module.exports = { createProject, getProjects, getProjectById };
+function isTrustedCloudinaryDownloadUrl(downloadUrl) {
+  if (typeof downloadUrl !== 'string' || downloadUrl.trim().length === 0) {
+    return false;
+  }
+
+  let parsedUrl;
+
+  try {
+    parsedUrl = new URL(downloadUrl);
+  } catch (error) {
+    return false;
+  }
+
+  return (
+    parsedUrl.protocol === 'https:' &&
+    parsedUrl.hostname === cloudinaryApiHostname &&
+    parsedUrl.username.length === 0 &&
+    parsedUrl.password.length === 0 &&
+    parsedUrl.port.length === 0
+  );
+}
+
+async function cancelImageResponse(response) {
+  if (!response || !response.body || response.body.locked) {
+    return;
+  }
+
+  try {
+    await response.body.cancel();
+  } catch (error) {
+    console.error('Unable to cancel upstream image response.');
+  }
+}
+
+async function cancelImageReader(reader) {
+  try {
+    await reader.cancel();
+  } catch (error) {
+    console.error('Unable to cancel upstream image response.');
+  }
+}
+
+function matchesImageSignature(buffer, mimeType) {
+  if (mimeType === 'image/jpeg') {
+    return (
+      buffer.length >= 3 &&
+      buffer[0] === 0xff &&
+      buffer[1] === 0xd8 &&
+      buffer[2] === 0xff
+    );
+  }
+
+  if (mimeType === 'image/png') {
+    const pngSignature = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ]);
+
+    return (
+      buffer.length >= pngSignature.length &&
+      buffer.subarray(0, pngSignature.length).equals(pngSignature)
+    );
+  }
+
+  return false;
+}
+
+async function getProjectImage(req, res, next) {
+  if (!req.user || !req.user._id) {
+    return res.status(401).json({
+      success: false,
+      message: 'Not authorized.',
+    });
+  }
+
+  const projectId = req.params && req.params.id;
+
+  if (!mongoose.isObjectIdOrHexString(projectId)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid project ID.',
+    });
+  }
+
+  let project;
+
+  try {
+    project = await Project.findOne({
+      _id: projectId,
+      ownerId: req.user._id,
+    });
+  } catch (error) {
+    return next(error);
+  }
+
+  if (!project) {
+    return res.status(404).json({
+      success: false,
+      message: 'Project not found.',
+    });
+  }
+
+  const publicId = project.image && project.image.publicId;
+  const mimeType = project.image && project.image.mimeType;
+
+  if (
+    typeof publicId !== 'string' ||
+    publicId.trim().length === 0 ||
+    !['image/jpeg', 'image/png'].includes(mimeType)
+  ) {
+    return res.status(502).json({
+      success: false,
+      message: 'Unable to retrieve project image.',
+    });
+  }
+
+  let timeoutSignal;
+  let upstreamResponse;
+  let reader;
+
+  try {
+    const downloadUrl = await getRoomImageDownloadUrl(publicId, mimeType);
+
+    if (!isTrustedCloudinaryDownloadUrl(downloadUrl)) {
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to retrieve project image.',
+      });
+    }
+
+    timeoutSignal = AbortSignal.timeout(roomImageDownloadTimeoutMs);
+    upstreamResponse = await fetch(downloadUrl, {
+      redirect: 'manual',
+      signal: timeoutSignal,
+    });
+
+    if (!upstreamResponse || upstreamResponse.status !== 200) {
+      await cancelImageResponse(upstreamResponse);
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to retrieve project image.',
+      });
+    }
+
+    const contentTypeHeader = upstreamResponse.headers.get('content-type');
+    const upstreamMimeType =
+      typeof contentTypeHeader === 'string'
+        ? contentTypeHeader.split(';', 1)[0].trim().toLowerCase()
+        : '';
+
+    if (upstreamMimeType !== mimeType) {
+      await cancelImageResponse(upstreamResponse);
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to retrieve project image.',
+      });
+    }
+
+    const contentLengthHeader = upstreamResponse.headers.get('content-length');
+
+    if (contentLengthHeader !== null) {
+      const contentLength = contentLengthHeader.trim();
+
+      if (!/^\d+$/.test(contentLength)) {
+        await cancelImageResponse(upstreamResponse);
+        return res.status(502).json({
+          success: false,
+          message: 'Unable to retrieve project image.',
+        });
+      }
+
+      const contentLengthBytes = Number(contentLength);
+
+      if (
+        !Number.isSafeInteger(contentLengthBytes) ||
+        contentLengthBytes > maximumRoomImageDownloadBytes
+      ) {
+        await cancelImageResponse(upstreamResponse);
+        return res.status(502).json({
+          success: false,
+          message: 'Unable to retrieve project image.',
+        });
+      }
+    }
+
+    if (!upstreamResponse.body) {
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to retrieve project image.',
+      });
+    }
+
+    reader = upstreamResponse.body.getReader();
+    const imageChunks = [];
+    let receivedBytes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) {
+        break;
+      }
+
+      if (!(value instanceof Uint8Array)) {
+        throw new Error('Invalid upstream image data.');
+      }
+
+      receivedBytes += value.byteLength;
+
+      if (receivedBytes > maximumRoomImageDownloadBytes) {
+        await cancelImageReader(reader);
+        reader = null;
+        return res.status(502).json({
+          success: false,
+          message: 'Unable to retrieve project image.',
+        });
+      }
+
+      imageChunks.push(Buffer.from(value));
+    }
+
+    reader.releaseLock();
+    reader = null;
+    const imageBuffer = Buffer.concat(imageChunks, receivedBytes);
+
+    if (!matchesImageSignature(imageBuffer, mimeType)) {
+      await cancelImageResponse(upstreamResponse);
+      return res.status(502).json({
+        success: false,
+        message: 'Unable to retrieve project image.',
+      });
+    }
+
+    return res.status(200).set({
+      'Content-Type': mimeType,
+      'Content-Length': String(imageBuffer.length),
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    }).send(imageBuffer);
+  } catch (error) {
+    if (reader) {
+      await cancelImageReader(reader);
+    } else {
+      await cancelImageResponse(upstreamResponse);
+    }
+
+    if (
+      (timeoutSignal && timeoutSignal.aborted) ||
+      (error && error.name === 'TimeoutError')
+    ) {
+      return res.status(504).json({
+        success: false,
+        message: 'Project image download timed out.',
+      });
+    }
+
+    return res.status(502).json({
+      success: false,
+      message: 'Unable to retrieve project image.',
+    });
+  }
+}
+
+module.exports = {
+  createProject,
+  getProjects,
+  getProjectById,
+  getProjectImage,
+};

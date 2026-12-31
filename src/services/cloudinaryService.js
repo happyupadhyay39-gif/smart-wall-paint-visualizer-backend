@@ -3,6 +3,11 @@ const cloudinary = require('../config/cloudinary');
 
 const roomImageFolder = 'smart-wall-paint-visualizer/rooms';
 const allowedFormats = ['jpg', 'png'];
+const mimeTypeToCloudinaryFormat = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+};
+const roomImageDownloadUrlExpirationSeconds = 5 * 60;
 
 function detectImageFormat(buffer) {
   if (!Buffer.isBuffer(buffer)) {
@@ -115,4 +120,54 @@ async function deleteRoomImage(publicId) {
   return result.result;
 }
 
-module.exports = { uploadRoomImage, deleteRoomImage };
+async function getRoomImageDownloadUrl(publicId, mimeType) {
+  if (typeof publicId !== 'string' || publicId.trim().length === 0) {
+    throw new Error('A valid Cloudinary public ID is required.');
+  }
+
+  const format =
+    typeof mimeType === 'string' &&
+    Object.prototype.hasOwnProperty.call(mimeTypeToCloudinaryFormat, mimeType)
+      ? mimeTypeToCloudinaryFormat[mimeType]
+      : null;
+
+  if (!format) {
+    throw new Error('A supported image MIME type is required.');
+  }
+
+  const expiresAt =
+    Math.floor(Date.now() / 1000) + roomImageDownloadUrlExpirationSeconds;
+
+  try {
+    const downloadUrl = cloudinary.utils.private_download_url(
+      publicId,
+      format,
+      {
+        resource_type: 'image',
+        type: 'authenticated',
+        expires_at: expiresAt,
+        secure: true,
+      }
+    );
+
+    if (typeof downloadUrl !== 'string' || downloadUrl.trim().length === 0) {
+      throw new Error('Cloudinary returned an invalid download URL.');
+    }
+
+    const parsedUrl = new URL(downloadUrl);
+
+    if (parsedUrl.protocol !== 'https:' || !parsedUrl.hostname) {
+      throw new Error('Cloudinary returned an invalid download URL.');
+    }
+
+    return downloadUrl;
+  } catch (error) {
+    throw new Error('Room image download URL generation failed.');
+  }
+}
+
+module.exports = {
+  uploadRoomImage,
+  deleteRoomImage,
+  getRoomImageDownloadUrl,
+};
