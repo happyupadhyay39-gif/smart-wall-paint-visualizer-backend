@@ -5,6 +5,7 @@ const express = require('express');
 const helmet = require('helmet');
 const connectDB = require('./config/db');
 const authRoutes = require('./routes/authRoutes');
+const projectRoutes = require('./routes/projectRoutes');
 const { protect } = require('./middleware/authMiddleware');
 const { adminOnly } = require('./middleware/roleMiddleware');
 
@@ -38,6 +39,7 @@ app.get('/api/health', (req, res) => {
 });
 
 app.use('/api/auth', authRoutes);
+app.use('/api/projects', projectRoutes);
 
 app.get('/api/test-protected', protect, (req, res) => {
   res.status(200).json({
