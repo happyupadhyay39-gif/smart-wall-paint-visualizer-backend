@@ -137,4 +137,66 @@ async function createProject(req, res, next) {
   }
 }
 
-module.exports = { createProject };
+async function getProjects(req, res, next) {
+  if (!req.user || !req.user._id) {
+    return res.status(401).json({
+      success: false,
+      message: 'Not authorized.',
+    });
+  }
+
+  try {
+    const projects = await Project.find({ ownerId: req.user._id }).sort({
+      updatedAt: -1,
+    });
+
+    return res.status(200).json({
+      success: true,
+      count: projects.length,
+      projects,
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function getProjectById(req, res, next) {
+  if (!req.user || !req.user._id) {
+    return res.status(401).json({
+      success: false,
+      message: 'Not authorized.',
+    });
+  }
+
+  const projectId = req.params && req.params.id;
+
+  if (!mongoose.isObjectIdOrHexString(projectId)) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid project ID.',
+    });
+  }
+
+  try {
+    const project = await Project.findOne({
+      _id: projectId,
+      ownerId: req.user._id,
+    });
+
+    if (!project) {
+      return res.status(404).json({
+        success: false,
+        message: 'Project not found.',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      project,
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+module.exports = { createProject, getProjects, getProjectById };
